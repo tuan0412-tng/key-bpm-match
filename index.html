@@ -1,0 +1,79 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Key · BPM · Match</title>
+<meta name="description" content="Thả file nhạc / SFX để xem key, BPM, tuning, loudness và số semitone/cent cần pitch shift để khớp file gốc. Chạy hoàn toàn trong trình duyệt.">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='7' fill='%23161a1f'/><path d='M9 22V10l14-3v12' stroke='%23f2b84b' stroke-width='2.4' fill='none' stroke-linecap='round' stroke-linejoin='round'/><circle cx='7' cy='22' r='3' fill='%23f2b84b'/><circle cx='21' cy='19' r='3' fill='%23f2b84b'/></svg>">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand">
+    <h1>Key · BPM · Match</h1>
+    <p>File chỉ được xử lý trong trình duyệt của bạn, không tải lên đâu cả.</p>
+  </div>
+  <div class="settings">
+    <label class="field" title="Tương thích: file minor khớp với giọng minor song song của file gốc (Am ↔ C). Cùng tonic: luôn đưa về cùng chủ âm.">
+      <span>Cách match key</span>
+      <select id="matchMode">
+        <option value="relative">Tương thích (relative)</option>
+        <option value="tonic">Cùng tonic</option>
+      </select>
+    </label>
+    <label class="field">
+      <span>Target LUFS</span>
+      <input id="targetLufs" type="number" value="-14" step="0.5" min="-40" max="0">
+    </label>
+    <div class="btns">
+      <button id="exportCsv" class="btn" disabled>Xuất CSV</button>
+      <button id="exportJson" class="btn" disabled>JSON</button>
+      <button id="clearAll" class="btn ghost" disabled>Xoá hết</button>
+    </div>
+  </div>
+</header>
+
+<main>
+  <label id="drop" class="drop" tabindex="0">
+    <input id="fileInput" type="file" accept="audio/*,.wav,.mp3,.aif,.aiff,.flac,.m4a,.ogg" multiple hidden>
+    <strong>Thả file nhạc / SFX vào đây</strong>
+    <span>hoặc bấm để chọn · wav, mp3, aiff, flac, m4a, ogg · file đầu tiên sẽ là file gốc (REF)</span>
+  </label>
+
+  <section id="refBar" class="refbar" hidden></section>
+
+  <div class="tablewrap" id="tableWrap" hidden>
+    <table id="table">
+      <thead>
+        <tr>
+          <th class="c-star" title="Chọn file gốc">REF</th>
+          <th>File</th>
+          <th>Key</th>
+          <th>Alt key</th>
+          <th class="num">BPM</th>
+          <th class="num" title="Độ lệch tuning so với A = 440 Hz">Tuning</th>
+          <th class="num hl">Pitch → REF</th>
+          <th class="num">Speed → REF</th>
+          <th class="num">LUFS</th>
+        </tr>
+      </thead>
+      <tbody id="rows"></tbody>
+    </table>
+  </div>
+
+  <section id="detail" class="detail" hidden></section>
+
+  <footer class="foot">
+    Key: Essentia.js (bỏ phiếu 5 profile) · BPM: RhythmExtractor2013 · Loudness: BS.1770 · Pitch shift nghe thử: SoundTouch.
+    Máy đoán key đúng khoảng 75–85% với nhạc, nên luôn xem thêm Alt key và tin tai mình.
+  </footer>
+</main>
+
+<div id="toast" class="toast" role="status" aria-live="polite"></div>
+<script type="module" src="app.js"></script>
+</body>
+</html>
