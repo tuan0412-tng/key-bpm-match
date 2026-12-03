@@ -26,8 +26,13 @@ const state = {
   mode: 'relative',
   target: -14,
   matchSpeed: false,
+  // Resolve plugin only: what "Áp" writes into the clip.
+  apply: { pitch: true, speed: false, gain: false, beats: false, keywords: true },
+  undo: [],
 };
 let nextId = 1;
+// Present only inside the DaVinci Resolve plugin (preload.js); the web version runs without it.
+const host = window.resolveAPI || null;
 
 /* ---------------- worker ---------------- */
 
@@ -120,6 +125,137 @@ function decodeAiff(ab) {
   return out;
 }
 
+/* ---------------- Resolve clips (plugin only) ---------------- */
+
+const fullDecodeCache = new Map(); // file path -> whole decoded AudioBuffer
+
+function toArrayBuffer(bytes) {
+  if (bytes instanceof ArrayBuffer) return bytes;
+  return bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+}
+
+function sliceBuffer(buf, t0, t1) {
+  const s = Math.max(0, Math.floor(t0 * buf.sampleRate));
+  const e = Math.min(buf.length, Math.ceil(t1 * buf.sampleRate));
+  if (s === 0 && e >= buf.length) return buf;
+  const out = ctx().createBuffer(buf.numberOfChannels, Math.max(1, e - s), buf.sampleRate);
+  for (let c = 0; c < buf.numberOfChannels; c++) out.copyToChannel(buf.getChannelData(c).subarray(s, e), c);
+  return out;
+}
+
+// Decode only the part of the source file the timeline clip actually uses.
+async function decodeClip(rc) {
+  let full = fullDecodeCache.get(rc.path);
+  if (!full) {
+    if (!rc.path) throw new Error('Clip không có file nguồn (title / generator?)');
+    const bytes = toArrayBuffer(await host.readFile(rc.path));
+    try {
+      full = await ctx().decodeAudioData(bytes.slice(0));
+    } catch (_) {
+      full = decodeAiff(bytes);
+      if (!full) {
+        // e.g. ProRes MOV with PCM audio: decode just the used range with ffmpeg.
+        const wav = toArrayBuffer(await host.ffmpegDecode(rc.path, rc.srcIn, rc.srcOut - rc.srcIn));
+        return await ctx().decodeAudioData(wav);
+      }
+    }
+    fullDecodeCache.set(rc.path, full);
+  }
+  return sliceBuffer(full, rc.srcIn, rc.srcOut);
+}
+
+async function loadSelection() {
+  const btn = $('#rGet');
+  btn.disabled = true;
+  try {
+    const sel = await host.getSelection();
+    $('#rInfo').innerHTML = `<b>${esc(sel.project)}</b> · ${esc(sel.timeline)} · ${sel.fps} fps · ${sel.items.length} clip âm thanh`;
+    if (!sel.items.length) {
+      toast(sel.selectedCount ? 'Clip đang chọn không có audio' : 'Chưa chọn clip nào trên timeline');
+      return;
+    }
+    state.fps = sel.fps;
+    let added = 0;
+    for (const rc of sel.items) {
+      const existing = state.files.find((f) => f.rc?.uid === rc.uid);
+      if (existing) { existing.rc = { ...existing.rc, ...rc }; continue; }
+      const f = { id: nextId++, name: rc.name, rc, status: 'queued', stage: 'Chờ', result: null, buffer: null, kindOverride: null };
+      state.files.push(f);
+      if (!state.refId) state.refId = f.id;
+      added++;
+    }
+    toast(added ? `Đã thêm ${added} clip` : 'Các clip này đã có trong danh sách');
+    render();
+    pump();
+  } catch (err) {
+    toast('Lỗi: ' + err.message, 5000);
+  } finally {
+    btn.disabled = false;
+  }
+}
+
+function opsFor(f) {
+  const ref = byId(state.refId), r = f.result, o = state.apply, ops = {};
+  if (o.pitch) { const s = shiftFor(f, ref); if (s) ops.pitch = { semis: s.semis, cents: s.cents }; }
+  if (o.speed) { const sp = speedFor(f, ref); if (sp && Math.abs(sp.ratio - 1) > 0.0005) ops.speedPct = +(sp.ratio * 100).toFixed(3); }
+  if (o.gain && isFinite(r.loud.integrated)) ops.volumeDb = +Math.max(-60, Math.min(30, state.target - r.loud.integrated)).toFixed(1);
+  if (o.beats && r.rhythm?.ticks?.length) ops.beats = { times: r.rhythm.ticks, offset: 0 };
+  if (o.keywords) {
+    const k = kindOf(f), kw = [];
+    if (k === 'music' && r.key) kw.push('Key ' + keyName(r.key.root, r.key.scale), 'Camelot ' + camelot(r.key.root, r.key.scale));
+    else if (r.dominant?.midi != null && k !== 'atonal') kw.push('Note ' + noteOf(r.dominant.midi).name);
+    if (r.rhythm) kw.push(fmtBpm(r.rhythm.bpm) + ' BPM');
+    if (kw.length) ops.keywords = kw;
+  }
+  return ops;
+}
+
+async function applyToClips(files) {
+  const batch = [];
+  const errors = [];
+  let n = 0;
+  for (const f of files) {
+    if (!f.rc || f.status !== 'done') continue;
+    const ops = opsFor(f);
+    if (f.id === state.refId) { delete ops.pitch; delete ops.speedPct; }
+    if (!Object.keys(ops).length) continue;
+    try {
+      const res = await host.apply(f.rc.uid, ops);
+      batch.push({ uid: f.rc.uid, before: res.before });
+      f.rc.props = { pitchSemis: res.now.pitchSemis, pitchCents: res.now.pitchCents, volume: res.now.volume };
+      f.rc.speed = res.now.speed;
+      f.applied = res.done.join(', ');
+      n++;
+    } catch (err) {
+      errors.push(`${f.name}: ${err.message}`);
+    }
+  }
+  if (batch.length) state.undo.push(batch);
+  render();
+  toast(errors.length ? `Áp ${n} clip, lỗi ${errors.length}: ${errors[0]}` : n ? `Đã áp vào ${n} clip trong Resolve` : 'Không có gì để áp (kiểm tra các ô tick)', errors.length ? 6000 : 2600);
+}
+
+async function undoLast() {
+  const batch = state.undo.pop();
+  if (!batch) return;
+  let n = 0;
+  for (const b of batch) {
+    try {
+      if (await host.restore(b.uid, b.before)) {
+        n++;
+        const f = state.files.find((x) => x.rc?.uid === b.uid);
+        if (f) {
+          f.rc.props = { pitchSemis: b.before.AudioPitchSemiTones, pitchCents: b.before.AudioPitchCents, volume: b.before.AudioVolume };
+          f.rc.speed = b.before.speed?.Percentage || 100;
+          f.applied = 'đã hoàn tác';
+        }
+      }
+    } catch (_) { /* clip gone */ }
+  }
+  render();
+  toast(`Đã hoàn tác ${n} clip (Pitch / Speed / Volume; marker và Keywords giữ nguyên)`, 4000);
+}
+
 async function toMono44k(buffer) {
   const sr = 44100;
   const len = Math.max(1, Math.ceil(buffer.duration * sr));
@@ -142,7 +278,7 @@ async function pump() {
   busy = true;
   try {
     f.status = 'working'; f.stage = 'Giải mã'; renderRows();
-    f.buffer = await decode(f.file);
+    f.buffer = f.rc ? await decodeClip(f.rc) : await decode(f.file);
     const mono = await toMono44k(f.buffer);
     const channels = [];
     for (let c = 0; c < Math.min(2, f.buffer.numberOfChannels); c++) channels.push(f.buffer.getChannelData(c).slice());
@@ -246,6 +382,10 @@ function render() {
   $('#exportCsv').disabled = !done;
   $('#exportJson').disabled = !done;
   $('#clearAll').disabled = !any;
+  if (host) {
+    $('#rApplyAll').disabled = !state.files.some((f) => f.rc && f.status === 'done');
+    $('#rUndo').disabled = !state.undo.length;
+  }
   renderRef();
   renderRows();
   renderDetail();
@@ -287,7 +427,8 @@ function renderRows() {
       return `<tr data-id="${f.id}"><td class="c-star">${star}</td><td>${nameCell}</td><td colspan="7" class="status"><span class="spin"></span>${esc(f.stage || 'Chờ')}…</td></tr>`;
     }
     const k = kindOf(f);
-    nameCell += `<span class="sub">${fmtDur(r.duration)}<button class="kind" data-kind="${f.id}" title="Bấm để đổi loại file">${KIND_LABEL[k]}${f.kindOverride ? ' ✎' : ''}</button></span>`;
+    nameCell += `<span class="sub">${f.rc ? `${f.rc.track} · ${f.rc.tc} · ` : ''}${fmtDur(r.duration)}<button class="kind" data-kind="${f.id}" title="Bấm để đổi loại file">${KIND_LABEL[k]}${f.kindOverride ? ' ✎' : ''}</button></span>`;
+    if (f.applied) nameCell += `<span class="applied">✓ ${esc(f.applied)}</span>`;
 
     let keyCell = '<span class="dim">—</span>', altCell = '<span class="dim">—</span>', tunCell = '<span class="dim">—</span>';
     if (k === 'music' && r.key) {
@@ -384,8 +525,10 @@ function renderDetail() {
         <button class="btn ghost" data-play="stop">■ Dừng</button>
         <label class="chk"><input type="checkbox" id="matchSpeed" ${state.matchSpeed ? 'checked' : ''} ${sp ? '' : 'disabled'}> kèm match speed</label>
         <button class="btn" id="dlShift" ${canShift ? '' : 'disabled'}>⬇ WAV đã shift</button>
-        <button class="btn ghost" id="removeFile">Xoá file</button>
+        <button class="btn ghost" id="removeFile">Xoá khỏi danh sách</button>
+        ${host && f.rc ? `<button class="btn primary" id="rApplyOne">Áp vào clip trong Resolve</button>` : ''}
       </div>
+      ${host && f.rc ? `<div class="rinfo" style="margin-top:10px">Clip ${esc(f.rc.track)} · ${esc(f.rc.tc)} hiện tại: Pitch <b>${signed(f.rc.props.pitchSemis)} st ${signed(f.rc.props.pitchCents)} ¢</b> · Speed <b>${(+f.rc.speed).toFixed(1)}%</b> · Volume <b>${signed(f.rc.props.volume, 1)} dB</b></div>` : ''}
       <div class="grid">${stats.join('')}</div>
       ${resolve}
     </div>
@@ -658,6 +801,12 @@ $('#detail').addEventListener('click', async (e) => {
     } catch (err) { toast('Lỗi: ' + err.message); }
     return;
   }
+  if (e.target.id === 'rApplyOne') {
+    const f = byId(state.selId);
+    if (f.id === state.refId && (state.apply.pitch || state.apply.speed)) toast('Clip này là REF: chỉ áp Volume / marker / Keywords');
+    await applyToClips([f]);
+    return;
+  }
   if (e.target.id === 'removeFile') {
     const id = state.selId;
     stop();
@@ -705,11 +854,27 @@ function toast(msg, ms = 2600) {
   toastTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
 
-function save() { try { localStorage.setItem('kbm-settings', JSON.stringify({ mode: state.mode, target: state.target })); } catch (_) { /* storage blocked */ } }
+function save() { try { localStorage.setItem('kbm-settings', JSON.stringify({ mode: state.mode, target: state.target, apply: state.apply })); } catch (_) { /* storage blocked */ } }
 try {
   const s = JSON.parse(localStorage.getItem('kbm-settings') || 'null');
-  if (s) { state.mode = s.mode || state.mode; state.target = isFinite(s.target) ? s.target : state.target; }
+  if (s) {
+    state.mode = s.mode || state.mode;
+    state.target = isFinite(s.target) ? s.target : state.target;
+    if (s.apply) Object.assign(state.apply, s.apply);
+  }
 } catch (_) { /* storage blocked */ }
+
+if (host) {
+  $('#resolveBar').hidden = false;
+  $('#drop span').textContent = 'hoặc bấm để chọn · có thể thả 1 bài nhạc làm REF rồi áp cho clip trên timeline';
+  for (const el of document.querySelectorAll('[data-opt]')) {
+    el.checked = !!state.apply[el.dataset.opt];
+    el.addEventListener('change', () => { state.apply[el.dataset.opt] = el.checked; save(); });
+  }
+  $('#rGet').addEventListener('click', loadSelection);
+  $('#rApplyAll').addEventListener('click', () => applyToClips(state.files));
+  $('#rUndo').addEventListener('click', undoLast);
+}
 $('#matchMode').value = state.mode;
 $('#targetLufs').value = state.target;
 render();

@@ -78,6 +78,20 @@ main { padding: 20px clamp(16px, 3vw, 36px) 40px; max-width: 1500px; margin: 0 a
 .drop.over { border-color: var(--accent); background: var(--accent-soft); }
 .drop.compact { min-height: 64px; flex-direction: row; gap: 12px; }
 
+.rbar {
+  margin-bottom: 16px; padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+  background: var(--panel); border: 1px solid var(--line); border-radius: var(--radius);
+}
+.rrow { display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; }
+.rinfo { color: var(--muted); font-size: 13px; }
+.rinfo b { color: var(--text); font-weight: 600; }
+.rlabel { font-size: 12px; color: var(--muted); }
+.rspacer { flex: 1; }
+.chk { display: inline-flex; gap: 6px; align-items: center; color: var(--muted); font-size: 13px; cursor: pointer; }
+.chk input { accent-color: var(--accent); }
+.rtag { display: inline-block; margin-left: 6px; font-size: 11px; font-family: var(--mono); color: var(--info); }
+.applied { color: var(--good); font-size: 12px; }
+
 .refbar {
   margin-top: 16px; display: flex; flex-wrap: wrap; gap: 8px 20px; align-items: center;
   padding: 12px 16px; border-radius: var(--radius);
