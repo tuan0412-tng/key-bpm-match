@@ -566,11 +566,11 @@ function beatControls(f) {
   const m = state.markers;
   const resolvePart = host && f.rc ? `
       <div class="rrow">
-        <span class="rlabel">Marker trên timeline</span>
+        <span class="rlabel">Marker trên clip nhạc</span>
         <select id="mkMode" class="sel"><option value="all" ${m.mode === 'all' ? 'selected' : ''}>Mọi beat</option><option value="down" ${m.mode === 'down' ? 'selected' : ''}>Chỉ beat 1 mỗi ô nhịp</option></select>
         <label class="chk">Beat 1 <i class="sw" style="background:${SWATCH[m.down]}"></i><select id="mkDown" class="sel">${opts(m.down)}</select></label>
         <label class="chk" ${m.mode === 'down' ? 'hidden' : ''}>Beat khác <i class="sw" style="background:${SWATCH[m.beat]}"></i><select id="mkBeat" class="sel">${opts(m.beat)}</select></label>
-        <button class="btn primary" id="mkAdd">Đặt beat marker lên timeline</button>
+        <button class="btn primary" id="mkAdd">Đặt beat marker lên clip</button>
         <button class="btn ghost" id="mkClear">Xoá beat marker</button>
       </div>` : '';
   return `
@@ -594,7 +594,7 @@ async function placeBeatMarkers(f) {
   const btn = $('#mkAdd');
   if (btn) btn.disabled = true;
   try {
-    const res = await host.addTimelineBeats(f.rc.uid, {
+    const res = await host.addClipBeats(f.rc.uid, {
       times: bi.ticks,
       downs: bi.ticks.map((_, i) => bi.isDown(i)),
       bars: bi.ticks.map((_, i) => bi.barOf(i)),
@@ -603,7 +603,7 @@ async function placeBeatMarkers(f) {
       colors: { down: state.markers.down, beat: state.markers.beat },
       note: `${fmtBpm(f.result.rhythm.bpm)} BPM · ${bi.meter}/4 · ${f.name}`,
     });
-    f.applied = `${res.added} beat marker trên timeline`;
+    f.applied = `${res.added} beat marker trên clip`;
     toast(`Đã đặt ${res.added} marker${res.removed ? `, thay ${res.removed} marker cũ` : ''}${res.occupied ? ` · ${res.occupied} beat trùng frame có marker khác nên bỏ qua` : ''}`, 5000);
     renderRows();
   } catch (err) {
@@ -917,9 +917,9 @@ $('#detail').addEventListener('click', async (e) => {
   if (e.target.id === 'mkClear') {
     const f = byId(state.selId);
     try {
-      const n = await host.clearTimelineBeats();
+      const n = await host.clearClipBeats(f.rc && f.rc.uid);
       f.applied = 'đã xoá beat marker';
-      toast(`Đã xoá ${n} beat marker trên timeline`);
+      toast(`Đã xoá ${n} beat marker`);
       renderRows();
     } catch (err) { toast('Lỗi: ' + err.message, 5000); }
     return;
