@@ -27,7 +27,8 @@ const state = {
   target: -14,
   matchSpeed: false,
   // Resolve plugin only: what "Áp" writes into the clip.
-  apply: { pitch: true, speed: false, gain: false, beats: false, keywords: true },
+  apply: { pitch: true, speed: false, gain: false, keywords: true },
+  markers: { mode: 'all', down: 'Red', beat: 'Cream' },
   undo: [],
 };
 let nextId = 1;
@@ -199,7 +200,6 @@ function opsFor(f) {
   if (o.pitch) { const s = shiftFor(f, ref); if (s) ops.pitch = { semis: s.semis, cents: s.cents }; }
   if (o.speed) { const sp = speedFor(f, ref); if (sp && Math.abs(sp.ratio - 1) > 0.0005) ops.speedPct = +(sp.ratio * 100).toFixed(3); }
   if (o.gain && isFinite(r.loud.integrated)) ops.volumeDb = +Math.max(-60, Math.min(30, state.target - r.loud.integrated)).toFixed(1);
-  if (o.beats && r.rhythm?.ticks?.length) ops.beats = { times: r.rhythm.ticks, offset: 0 };
   if (o.keywords) {
     const k = kindOf(f), kw = [];
     if (k === 'music' && r.key) kw.push('Key ' + keyName(r.key.root, r.key.scale), 'Camelot ' + camelot(r.key.root, r.key.scale));
@@ -368,6 +368,20 @@ function speedFor(f, ref) {
   return best;
 }
 
+// Beat grid with bar lines. Auto phase from the worker, adjustable per file (meter, shift).
+function beatInfo(f) {
+  const r = f?.result?.rhythm;
+  if (!r?.ticks?.length) return null;
+  const meter = f.meter || 4;
+  const auto = r.downbeat?.[meter]?.phase ?? 0;
+  const phase = mod(auto + (f.beatShift || 0), meter);
+  const ticks = r.ticks;
+  const isDown = (i) => mod(i - phase, meter) === 0;
+  const barOf = (i) => Math.floor((i - phase) / meter) + 1; // pickup beats before the first bar line = bar 0
+  const bars = Math.ceil((ticks.length - phase) / meter);
+  return { ticks, meter, phase, isDown, barOf, bars, firstDown: ticks[phase] };
+}
+
 const fmtShift = (s) => (s.semis === 0 && s.cents === 0 ? '0' : `${signed(s.semis)} st ${signed(s.cents)} ¢`);
 const speedNote = (s) => (s.k === 2 ? 'theo double-time' : s.k === 0.5 ? 'theo half-time' : '');
 
@@ -528,6 +542,7 @@ function renderDetail() {
         <button class="btn ghost" id="removeFile">Xoá khỏi danh sách</button>
         ${host && f.rc ? `<button class="btn primary" id="rApplyOne">Áp vào clip trong Resolve</button>` : ''}
       </div>
+      ${beatControls(f)}
       ${host && f.rc ? `<div class="rinfo" style="margin-top:10px">Clip ${esc(f.rc.track)} · ${esc(f.rc.tc)} hiện tại: Pitch <b>${signed(f.rc.props.pitchSemis)} st ${signed(f.rc.props.pitchCents)} ¢</b> · Speed <b>${(+f.rc.speed).toFixed(1)}%</b> · Volume <b>${signed(f.rc.props.volume, 1)} dB</b></div>` : ''}
       <div class="grid">${stats.join('')}</div>
       ${resolve}
@@ -539,6 +554,63 @@ function renderDetail() {
       ${compatList(ref)}
     </div>`;
   drawWave();
+}
+
+const MARKER_COLORS = ['Red', 'Yellow', 'Green', 'Cyan', 'Blue', 'Purple', 'Fuchsia', 'Rose', 'Lavender', 'Sky', 'Mint', 'Lemon', 'Sand', 'Cocoa', 'Cream', 'Pink'];
+const SWATCH = { Red: '#e64b3c', Yellow: '#e8c23a', Green: '#4cb35a', Cyan: '#3ec1d3', Blue: '#3a7be0', Purple: '#8a4fd8', Fuchsia: '#d13fbf', Rose: '#e68aa8', Lavender: '#b4a2e6', Sky: '#8cc8f0', Mint: '#8fdcb5', Lemon: '#e9ea7a', Sand: '#c9a46a', Cocoa: '#7a5233', Cream: '#efe5c8', Pink: '#f06aa8' };
+
+function beatControls(f) {
+  const bi = beatInfo(f);
+  if (!bi) return '';
+  const opts = (sel) => MARKER_COLORS.map((c) => `<option value="${c}" ${c === sel ? 'selected' : ''}>${c}</option>`).join('');
+  const m = state.markers;
+  const resolvePart = host && f.rc ? `
+      <div class="rrow">
+        <span class="rlabel">Marker trên timeline</span>
+        <select id="mkMode" class="sel"><option value="all" ${m.mode === 'all' ? 'selected' : ''}>Mọi beat</option><option value="down" ${m.mode === 'down' ? 'selected' : ''}>Chỉ beat 1 mỗi ô nhịp</option></select>
+        <label class="chk">Beat 1 <i class="sw" style="background:${SWATCH[m.down]}"></i><select id="mkDown" class="sel">${opts(m.down)}</select></label>
+        <label class="chk" ${m.mode === 'down' ? 'hidden' : ''}>Beat khác <i class="sw" style="background:${SWATCH[m.beat]}"></i><select id="mkBeat" class="sel">${opts(m.beat)}</select></label>
+        <button class="btn primary" id="mkAdd">Đặt beat marker lên timeline</button>
+        <button class="btn ghost" id="mkClear">Xoá beat marker</button>
+      </div>` : '';
+  return `
+    <div class="beatbox">
+      <div class="rrow">
+        <span class="rlabel">Nhịp</span>
+        <select id="meter" class="sel"><option value="4" ${bi.meter === 4 ? 'selected' : ''}>4/4</option><option value="3" ${bi.meter === 3 ? 'selected' : ''}>3/4</option></select>
+        <span class="rlabel">Beat 1 đầu tiên</span>
+        <button class="btn" data-shift="-1" title="Dời beat 1 sớm hơn 1 phách" aria-label="Dời beat 1 sớm hơn">◀</button>
+        <span class="mono">${bi.firstDown.toFixed(2)} s</span>
+        <button class="btn" data-shift="1" title="Dời beat 1 trễ hơn 1 phách" aria-label="Dời beat 1 trễ hơn">▶</button>
+        <span class="sub">${bi.ticks.length} beat · ${bi.bars} ô nhịp</span>
+        <button class="btn" data-play="click">▶ Nghe kèm click</button>
+      </div>${resolvePart}
+    </div>`;
+}
+
+async function placeBeatMarkers(f) {
+  const bi = beatInfo(f);
+  if (!bi || !f.rc) return;
+  const btn = $('#mkAdd');
+  if (btn) btn.disabled = true;
+  try {
+    const res = await host.addTimelineBeats(f.rc.uid, {
+      times: bi.ticks,
+      downs: bi.ticks.map((_, i) => bi.isDown(i)),
+      bars: bi.ticks.map((_, i) => bi.barOf(i)),
+      meter: bi.meter,
+      onlyDown: state.markers.mode === 'down',
+      colors: { down: state.markers.down, beat: state.markers.beat },
+      note: `${fmtBpm(f.result.rhythm.bpm)} BPM · ${bi.meter}/4 · ${f.name}`,
+    });
+    f.applied = `${res.added} beat marker trên timeline`;
+    toast(`Đã đặt ${res.added} marker${res.removed ? `, thay ${res.removed} marker cũ` : ''}${res.occupied ? ` · ${res.occupied} beat trùng frame có marker khác nên bỏ qua` : ''}`, 5000);
+    renderRows();
+  } catch (err) {
+    toast('Lỗi: ' + err.message, 5000);
+  } finally {
+    if (btn) btn.disabled = false;
+  }
 }
 
 function wheelSvg(f, ref) {
@@ -605,10 +677,21 @@ function drawWave() {
   let mx = 0.0001;
   for (let i = 0; i < peaks.length; i++) mx = Math.max(mx, Math.abs(peaks[i]));
   const dur = f.result.duration;
-  // beat grid
-  if (f.result.rhythm?.ticks?.length) {
-    g.fillStyle = css.getPropertyValue('--line');
-    for (const t of f.result.rhythm.ticks) g.fillRect(Math.round(t / dur * w), 0, 1, h);
+  // beat grid: beat 1 of each bar in accent colour with its bar number
+  const bi = beatInfo(f);
+  if (bi) {
+    g.font = `10px ${css.getPropertyValue('--mono')}`;
+    bi.ticks.forEach((t, i) => {
+      const x = Math.round(t / dur * w);
+      if (bi.isDown(i)) {
+        g.fillStyle = css.getPropertyValue('--accent');
+        g.globalAlpha = 0.85; g.fillRect(x, 0, 1.5, h); g.globalAlpha = 1;
+        if (w / bi.bars > 18) g.fillText(String(bi.barOf(i)), x + 3, 11);
+      } else {
+        g.fillStyle = css.getPropertyValue('--line');
+        g.fillRect(x, 14, 1, h - 14);
+      }
+    });
   }
   let px = -1;
   if (play.id === f.id && play.sources.length) {
@@ -654,6 +737,26 @@ function startSources(list, offsetSec, rate, dur, id, mode) {
   tick();
 }
 
+// Metronome over the track: high blip on beat 1, low blip on other beats.
+function scheduleClicks(f, offset) {
+  const bi = beatInfo(f);
+  if (!bi) return;
+  const c = ctx();
+  bi.ticks.forEach((t, i) => {
+    if (t < offset) return;
+    const when = play.start + (t - offset);
+    const osc = c.createOscillator(), g = c.createGain();
+    osc.frequency.value = bi.isDown(i) ? 1760 : 990;
+    g.gain.setValueAtTime(0.0001, when);
+    g.gain.exponentialRampToValueAtTime(bi.isDown(i) ? 0.5 : 0.3, when + 0.003);
+    g.gain.exponentialRampToValueAtTime(0.0001, when + 0.05);
+    osc.connect(g).connect(c.destination);
+    osc.start(when);
+    osc.stop(when + 0.06);
+    play.sources.push(osc);
+  });
+}
+
 const shiftCache = new Map();
 async function shiftedBuffer(f) {
   const ref = byId(state.refId);
@@ -678,8 +781,9 @@ async function doPlay(mode, at = 0) {
   if (!f?.buffer) return;
   if (mode === 'stop') { stop(); return; }
   try {
-    if (mode === 'orig') {
+    if (mode === 'orig' || mode === 'click') {
       startSources([{ buffer: f.buffer, gain: 1 }], at * f.buffer.duration, 1, f.buffer.duration, f.id, mode);
+      if (mode === 'click') scheduleClicks(f, at * f.buffer.duration);
     } else {
       const ref = byId(state.refId);
       const isRef = ref && ref.id === f.id;
@@ -740,6 +844,7 @@ function rowsForExport() {
       camelot: key ? camelot(key.root, key.scale) : '',
       key_2nd: key?.second ? keyLong(key.second.root, key.second.scale) : '',
       bpm: r.rhythm ? +r.rhythm.bpm.toFixed(2) : '',
+      first_downbeat_s: beatInfo(f) ? +beatInfo(f).firstDown.toFixed(3) : '',
       tuning_cents: key ? +r.tuningCents.toFixed(1) : '',
       dominant_note: r.dominant?.midi != null ? noteOf(r.dominant.midi).name : '',
       dominant_hz: r.dominant?.hz ? +r.dominant.hz.toFixed(1) : '',
@@ -801,6 +906,24 @@ $('#detail').addEventListener('click', async (e) => {
     } catch (err) { toast('Lỗi: ' + err.message); }
     return;
   }
+  const sh = e.target.closest('[data-shift]');
+  if (sh) {
+    const f = byId(state.selId);
+    f.beatShift = (f.beatShift || 0) + Number(sh.dataset.shift);
+    renderDetail();
+    return;
+  }
+  if (e.target.id === 'mkAdd') { placeBeatMarkers(byId(state.selId)); return; }
+  if (e.target.id === 'mkClear') {
+    const f = byId(state.selId);
+    try {
+      const n = await host.clearTimelineBeats();
+      f.applied = 'đã xoá beat marker';
+      toast(`Đã xoá ${n} beat marker trên timeline`);
+      renderRows();
+    } catch (err) { toast('Lỗi: ' + err.message, 5000); }
+    return;
+  }
   if (e.target.id === 'rApplyOne') {
     const f = byId(state.selId);
     if (f.id === state.refId && (state.apply.pitch || state.apply.speed)) toast('Clip này là REF: chỉ áp Volume / marker / Keywords');
@@ -819,6 +942,10 @@ $('#detail').addEventListener('click', async (e) => {
 });
 $('#detail').addEventListener('change', (e) => {
   if (e.target.id === 'matchSpeed') { state.matchSpeed = e.target.checked; stop(); renderDetail(); }
+  if (e.target.id === 'meter') { const f = byId(state.selId); f.meter = Number(e.target.value); f.beatShift = 0; renderDetail(); }
+  if (e.target.id === 'mkMode') { state.markers.mode = e.target.value; save(); renderDetail(); }
+  if (e.target.id === 'mkDown') { state.markers.down = e.target.value; save(); renderDetail(); }
+  if (e.target.id === 'mkBeat') { state.markers.beat = e.target.value; save(); renderDetail(); }
 });
 
 $('#matchMode').addEventListener('change', (e) => { state.mode = e.target.value; shiftCache.clear(); stop(); render(); save(); });
@@ -854,13 +981,14 @@ function toast(msg, ms = 2600) {
   toastTimer = setTimeout(() => t.classList.remove('show'), ms);
 }
 
-function save() { try { localStorage.setItem('kbm-settings', JSON.stringify({ mode: state.mode, target: state.target, apply: state.apply })); } catch (_) { /* storage blocked */ } }
+function save() { try { localStorage.setItem('kbm-settings', JSON.stringify({ mode: state.mode, target: state.target, apply: state.apply, markers: state.markers })); } catch (_) { /* storage blocked */ } }
 try {
   const s = JSON.parse(localStorage.getItem('kbm-settings') || 'null');
   if (s) {
     state.mode = s.mode || state.mode;
     state.target = isFinite(s.target) ? s.target : state.target;
-    if (s.apply) Object.assign(state.apply, s.apply);
+    if (s.apply) { Object.assign(state.apply, s.apply); delete state.apply.beats; }
+    if (s.markers) Object.assign(state.markers, s.markers);
   }
 } catch (_) { /* storage blocked */ }
 

@@ -65,6 +65,11 @@ function analyze({ id, mono, channels, sr }) {
   if (duration >= 6) {
     progress(id, 'BPM');
     rhythm = detectRhythm(mono);
+    if (rhythm && rhythm.ticks.length >= 8) {
+      progress(id, 'Beat 1');
+      rhythm.downbeat = {};
+      for (const meter of [4, 3]) rhythm.downbeat[meter] = downbeatPhase(rhythm.ticks, mono, spec, meter);
+    }
   }
 
   // Classify: music with a key / tonal SFX with a dominant note / atonal.
@@ -127,7 +132,9 @@ function spectralPass(mono) {
   const refHz = 440 * Math.pow(2, tuningCents / 1200);
 
   // Second pass: HPCP at the measured tuning, energy-weighted average.
+  // Also keep a 12-bin chroma per frame (for downbeat detection: chords change on bar lines).
   const hpcpSum = new Float64Array(36);
+  const chroma = new Float32Array(peakFreqs.length * 12);
   let active = 0;
   for (let i = 0; i < peakFreqs.length; i++) {
     const f = peakFreqs[i];
@@ -137,14 +144,17 @@ function spectralPass(mono) {
     const h = E.HPCP(fv, mv, false, 500, 8, 3500, false, 25, false, 'unitMax', refHz, ANALYSIS_SR, 36, 'cosine', 1);
     const ha = E.vectorToArray(h.hpcp);
     const w = Math.min(1, rmsList[i] * 20);
-    for (let j = 0; j < 36; j++) hpcpSum[j] += ha[j] * w;
+    for (let j = 0; j < 36; j++) {
+      hpcpSum[j] += ha[j] * w;
+      chroma[i * 12 + (9 + Math.round(j / 3)) % 12] += ha[j];
+    }
     active++;
     free(fv, mv, h.hpcp);
   }
   let mx = 0;
   for (let j = 0; j < 36; j++) mx = Math.max(mx, hpcpSum[j]);
   const hpcp = Array.from(hpcpSum, (v) => (mx > 0 ? v / mx : 0));
-  return { hpcp, tuningCents, refHz, pitches, activeFrames: active };
+  return { hpcp, tuningCents, refHz, pitches, activeFrames: active, chroma, frameCount: peakFreqs.length };
 }
 
 function detectKey(spec) {
@@ -259,6 +269,58 @@ function detectRhythm(mono) {
   free(v);
   if (!best.bpm || !isFinite(best.bpm)) return null;
   return { bpm: best.bpm, confidence: best.confidence, ticks: best.ticks, analyzedSec: len / ANALYSIS_SR };
+}
+
+/* ---------------- downbeats ---------------- */
+
+// Which beat (0..meter-1) is beat 1 of the bar. Bar lines usually carry the
+// strongest bass/kick hit and the chord changes, so score each phase by
+// low-band energy at the beat plus chroma change across the beat.
+function downbeatPhase(ticks, mono, spec, meter) {
+  const sr = ANALYSIS_SR;
+  // low-band envelope (one-pole low-pass ~150 Hz)
+  const a = Math.exp(-2 * Math.PI * 150 / sr);
+  const n = ticks.length;
+  const low = new Float64Array(n);
+  let y = 0, idx = 0;
+  const win0 = Math.round(0.03 * sr), win1 = Math.round(0.12 * sr);
+  for (let b = 0; b < n; b++) {
+    const s = Math.max(0, Math.round(ticks[b] * sr) - win0), e = Math.min(mono.length, Math.round(ticks[b] * sr) + win1);
+    if (s < idx) { y = 0; idx = s; }
+    for (; idx < s; idx++) y = (1 - a) * mono[idx] + a * y;
+    let acc = 0;
+    for (; idx < e; idx++) { y = (1 - a) * mono[idx] + a * y; acc += y * y; }
+    low[b] = Math.sqrt(acc / Math.max(1, e - s));
+  }
+  // chroma per beat interval and its change vs the previous beat
+  const frameSec = HOP / sr, F = spec.frameCount;
+  const beatChroma = [];
+  for (let b = 0; b < n; b++) {
+    const t0 = ticks[b], t1 = b + 1 < n ? ticks[b + 1] : ticks[b] + (ticks[b] - ticks[b - 1] || 0.5);
+    const v = new Float64Array(12);
+    for (let f = Math.max(0, Math.floor(t0 / frameSec)); f < Math.min(F, Math.ceil(t1 / frameSec)); f++) {
+      for (let k = 0; k < 12; k++) v[k] += spec.chroma[f * 12 + k];
+    }
+    beatChroma.push(v);
+  }
+  const change = new Float64Array(n);
+  for (let b = 1; b < n; b++) {
+    const p = beatChroma[b - 1], q = beatChroma[b];
+    let d = 0, np = 0, nq = 0;
+    for (let k = 0; k < 12; k++) { d += p[k] * q[k]; np += p[k] * p[k]; nq += q[k] * q[k]; }
+    change[b] = np && nq ? 1 - d / Math.sqrt(np * nq) : 0;
+  }
+  const z = (arr) => {
+    let m = 0; for (const v of arr) m += v; m /= arr.length;
+    let s = 0; for (const v of arr) s += (v - m) * (v - m); s = Math.sqrt(s / arr.length) || 1;
+    return Array.from(arr, (v) => (v - m) / s);
+  };
+  const zl = z(low), zc = z(change);
+  const scores = new Array(meter).fill(0), counts = new Array(meter).fill(0);
+  for (let b = 0; b < n; b++) { scores[b % meter] += zl[b] + zc[b]; counts[b % meter]++; }
+  for (let p = 0; p < meter; p++) scores[p] /= Math.max(1, counts[p]);
+  const order = scores.map((s, p) => [s, p]).sort((x, y2) => y2[0] - x[0]);
+  return { phase: order[0][1], margin: order[0][0] - (order[1] ? order[1][0] : 0) };
 }
 
 /* ---------------- loudness (EBU R128 / BS.1770) ---------------- */
