@@ -136,6 +136,9 @@ function toArrayBuffer(bytes) {
 }
 
 function sliceBuffer(buf, t0, t1) {
+  if (!(t1 > t0) || t0 >= buf.duration - 0.05) {
+    throw new Error(`Đoạn clip (${t0.toFixed(2)}–${t1.toFixed(2)} s) nằm ngoài file (dài ${buf.duration.toFixed(2)} s)`);
+  }
   const s = Math.max(0, Math.floor(t0 * buf.sampleRate));
   const e = Math.min(buf.length, Math.ceil(t1 * buf.sampleRate));
   if (s === 0 && e >= buf.length) return buf;
