@@ -23,6 +23,8 @@ const HOP = 2048;
 const MAX_KEY_SEC = 480;
 const MAX_RHYTHM_SEC = 300;
 
+// Essentia's vectorToArray throws "Empty vector input" on empty vectors (e.g. a frame with no spectral peaks).
+const toArr = (v) => { try { return v && v.size() > 0 ? ess().vectorToArray(v) : new Float32Array(0); } catch (_) { return new Float32Array(0); } };
 const free = (...v) => { for (const x of v) { try { x && x.delete && x.delete(); } catch (_) { /* already freed */ } } };
 
 self.onmessage = async (e) => {
@@ -57,18 +59,24 @@ function analyze({ id, mono, channels, sr }) {
   progress(id, 'Phân tích phổ');
   const spec = spectralPass(mono);
 
+  // Each stage is optional: a failure (silence, odd material) drops that result, not the whole file.
+  const safe = (fn) => { try { return fn(); } catch (_) { return null; } };
   progress(id, 'Key');
-  const key = spec.activeFrames >= 4 ? detectKey(spec) : null;
-  const dominant = dominantPitch(spec);
+  const key = spec.activeFrames >= 4 ? safe(() => detectKey(spec)) : null;
+  const dominant = safe(() => dominantPitch(spec));
 
   let rhythm = null;
-  if (duration >= 6) {
+  const audible = isFinite(loud.integrated) && loud.integrated > -60;
+  if (duration >= 6 && audible && spec.activeFrames >= 8) {
     progress(id, 'BPM');
-    rhythm = detectRhythm(mono);
+    rhythm = safe(() => detectRhythm(mono));
     if (rhythm && rhythm.ticks.length >= 8) {
       progress(id, 'Beat 1');
       rhythm.downbeat = {};
-      for (const meter of [4, 3]) rhythm.downbeat[meter] = downbeatPhase(rhythm.ticks, mono, spec, meter);
+      for (const meter of [4, 3]) {
+        const d = safe(() => downbeatPhase(rhythm.ticks, mono, spec, meter));
+        if (d) rhythm.downbeat[meter] = d;
+      }
     }
   }
 
@@ -88,8 +96,10 @@ function spectralPass(mono) {
   const E = ess();
   const len = Math.min(mono.length, MAX_KEY_SEC * ANALYSIS_SR);
   const signal = mono.subarray(0, len);
-  const frames = E.FrameGenerator(signal, FRAME, HOP);
-  const n = frames.size();
+  // Frames are cut in JS (FrameGenerator throws on silent input). Frame i is centred on i*HOP,
+  // zero-padded at the edges, same as Essentia's FrameGenerator default.
+  const n = Math.floor(len / HOP) + 1;
+  const buf = new Float32Array(FRAME);
 
   const peakFreqs = [];
   const peakMags = [];
@@ -98,21 +108,23 @@ function spectralPass(mono) {
   let tunSin = 0, tunCos = 0;
 
   for (let i = 0; i < n; i++) {
-    const frame = frames.get(i);
-    // RMS from the JS copy (vectorToArray is a slow per-element loop).
-    // FrameGenerator centres frame i on i*HOP (startFromZero=false).
-    const a0 = Math.max(0, i * HOP - FRAME / 2), a1 = Math.min(len, i * HOP + FRAME / 2);
+    const start = i * HOP - FRAME / 2;
     let s = 0;
-    for (let j = a0; j < a1; j++) s += signal[j] * signal[j];
+    for (let j = 0; j < FRAME; j++) {
+      const k = start + j;
+      const v = k >= 0 && k < len ? signal[k] : 0;
+      buf[j] = v; s += v * v;
+    }
     const rms = Math.sqrt(s / FRAME);
     rmsList.push(rms);
-    if (rms < 1e-3) { peakFreqs.push(null); peakMags.push(null); pitches.push(null); free(frame); continue; }
+    if (rms < 1e-3) { peakFreqs.push(null); peakMags.push(null); pitches.push(null); continue; }
+    const frame = E.arrayToVector(buf);
 
     const win = E.Windowing(frame, true, FRAME, 'blackmanharris62');
     const sp = E.Spectrum(win.frame, FRAME);
     const pk = E.SpectralPeaks(sp.spectrum, 0.0001, 5000, 60, 25, 'magnitude', ANALYSIS_SR);
-    const f = E.vectorToArray(pk.frequencies);
-    const m = E.vectorToArray(pk.magnitudes);
+    const f = toArr(pk.frequencies);
+    const m = toArr(pk.magnitudes);
     const py = E.PitchYinFFT(sp.spectrum, FRAME, true, 4000, 30, ANALYSIS_SR, 1);
     pitches.push({ hz: py.pitch, conf: py.pitchConfidence, rms });
     peakFreqs.push(f); peakMags.push(m);
@@ -126,7 +138,6 @@ function spectralPass(mono) {
     }
     free(pk.frequencies, pk.magnitudes, sp.spectrum, win.frame, frame);
   }
-  free(frames);
 
   const tuningCents = (tunSin === 0 && tunCos === 0) ? 0 : Math.atan2(tunSin, tunCos) / (2 * Math.PI) * 100;
   const refHz = 440 * Math.pow(2, tuningCents / 1200);
@@ -138,12 +149,13 @@ function spectralPass(mono) {
   let active = 0;
   for (let i = 0; i < peakFreqs.length; i++) {
     const f = peakFreqs[i];
-    if (!f || f.length === 0) continue;
+    if (!f || f.length === 0 || !peakMags[i] || peakMags[i].length !== f.length) continue;
     const fv = E.arrayToVector(f);
     const mv = E.arrayToVector(peakMags[i]);
     const h = E.HPCP(fv, mv, false, 500, 8, 3500, false, 25, false, 'unitMax', refHz, ANALYSIS_SR, 36, 'cosine', 1);
-    const ha = E.vectorToArray(h.hpcp);
+    const ha = toArr(h.hpcp);
     const w = Math.min(1, rmsList[i] * 20);
+    if (ha.length < 36) { free(fv, mv, h.hpcp); continue; }
     for (let j = 0; j < 36; j++) {
       hpcpSum[j] += ha[j] * w;
       chroma[i * 12 + (9 + Math.round(j / 3)) % 12] += ha[j];
@@ -246,7 +258,7 @@ function detectRhythm(mono) {
   const run = (minT, maxT) => {
     const r = E.RhythmExtractor2013(v, maxT, 'multifeature', minT);
     let ticks = [];
-    try { ticks = Array.from(E.vectorToArray(r.ticks)); } catch (_) { ticks = []; }
+    try { ticks = Array.from(toArr(r.ticks)); } catch (_) { ticks = []; }
     free(r.ticks, r.estimates, r.bpmIntervals);
     return { bpm: r.bpm, confidence: r.confidence, ticks };
   };
